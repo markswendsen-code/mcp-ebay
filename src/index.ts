@@ -8,16 +8,33 @@ import {
   Tool,
 } from "@modelcontextprotocol/sdk/types.js";
 import { chromium, Browser, Page } from "playwright";
+import * as fs from "fs";
 
 // ─── Browser singleton ───────────────────────────────────────────────────────
 
 let browser: Browser | null = null;
 
+/**
+ * Returns the path to the full Chromium binary if available. Passing this as
+ * executablePath forces Playwright to use the full Chrome binary instead of
+ * chrome-headless-shell, which can crash on JavaScript-heavy pages (e.g. eBay)
+ * in some environments. Falls back to Playwright's default if unavailable.
+ */
+function fullChromiumPath(): string | undefined {
+  try {
+    const p = chromium.executablePath();
+    return fs.existsSync(p) ? p : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 async function getBrowser(): Promise<Browser> {
   if (!browser || !browser.isConnected()) {
     browser = await chromium.launch({
       headless: true,
-      args: ["--no-sandbox", "--disable-setuid-sandbox"],
+      executablePath: fullChromiumPath(),
+      args: ["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage"],
     });
   }
   return browser;
@@ -25,11 +42,13 @@ async function getBrowser(): Promise<Browser> {
 
 async function newPage(): Promise<Page> {
   const b = await getBrowser();
-  const page = await b.newPage();
-  await page.setExtraHTTPHeaders({
-    "Accept-Language": "en-US,en;q=0.9",
+  const ctx = await b.newContext({
+    userAgent:
+      "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    viewport: { width: 1280, height: 800 },
+    locale: "en-US",
   });
-  return page;
+  return ctx.newPage();
 }
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
@@ -69,19 +88,27 @@ async function searchProducts(args: {
     if (args.sort) params.set("_sop", args.sort);
 
     await page.goto(ebayUrl(`/sch/i.html?${params}`), { waitUntil: "domcontentloaded" });
+    try { await page.waitForSelector(".s-card", { timeout: 5000 }); } catch { /* no results */ }
 
     const items = await page.evaluate((maxResults: number) => {
-      const cards = Array.from(document.querySelectorAll(".s-item")).slice(0, maxResults);
+      const cards = Array.from(document.querySelectorAll(".s-card")).slice(0, maxResults + 5);
       return cards.map((card) => {
-        const title = card.querySelector(".s-item__title")?.textContent?.trim() ?? "";
-        const price = card.querySelector(".s-item__price")?.textContent?.trim() ?? "";
-        const url = (card.querySelector(".s-item__link") as HTMLAnchorElement)?.href ?? "";
-        const condition = card.querySelector(".SECONDARY_INFO")?.textContent?.trim() ?? "";
-        const shipping = card.querySelector(".s-item__shipping")?.textContent?.trim() ?? "";
-        const bids = card.querySelector(".s-item__bids")?.textContent?.trim() ?? "";
+        const title =
+          card.querySelector(".s-card__title")?.textContent
+            ?.replace("Opens in a new window or tab", "")
+            ?.trim() ?? "";
+        const price = card.querySelector(".s-card__price")?.textContent?.trim() ?? "";
+        const url = (card.querySelector("a.s-card__link") as HTMLAnchorElement)?.href ?? "";
+        const condition = card.querySelector(".s-card__subtitle")?.textContent?.trim() ?? "";
+        const rows = Array.from(card.querySelectorAll(".s-card__attribute-row span"))
+          .map((el) => el.textContent?.trim())
+          .filter(Boolean) as string[];
+        const shipping = rows.find((t) => /delivery|shipping/i.test(t)) ?? "";
+        const bids = "";
         const itemId = url.match(/\/itm\/(\d+)/)?.[1] ?? "";
         return { itemId, title, price, condition, shipping, bids, url };
-      }).filter((i) => i.title && i.title !== "Shop on eBay");
+      }).filter((i) => i.title && i.title !== "Shop on eBay" && i.itemId && i.itemId !== "123456")
+        .slice(0, maxResults);
     }, args.max_results ?? 10);
 
     return JSON.stringify({ query: args.query, count: items.length, results: items }, null, 2);
@@ -93,35 +120,32 @@ async function searchProducts(args: {
 async function getItemDetails(args: { item_id: string }): Promise<string> {
   const page = await newPage();
   try {
+    // Warm up session via search page — direct item links trigger bot detection
+    await page.goto(ebayUrl("/sch/i.html?_nkw=tablet"), { waitUntil: "domcontentloaded" });
+    try { await page.waitForSelector(".s-card", { timeout: 5000 }); } catch { /* ok */ }
     await page.goto(ebayUrl(`/itm/${args.item_id}`), { waitUntil: "domcontentloaded" });
+    try { await page.waitForSelector("h1", { timeout: 5000 }); } catch { /* ok */ }
 
     const details = await page.evaluate(() => {
       const get = (sel: string) =>
         document.querySelector(sel)?.textContent?.trim() ?? "";
 
-      const title = get("h1.x-item-title__mainTitle span") || get(".x-item-title span");
-      const price =
-        get(".x-price-primary span.ux-textspans") || get(".x-bin-price__content span");
-      const condition = get(".x-item-condition-text span");
+      const title = get("h1 span.ux-textspans") || get("h1");
+      const price = get("[class*=x-price-primary] span.ux-textspans--BOLD") ||
+        get("[class*=x-price-primary] span");
+      const condition = get(".x-item-condition-text .ux-textspans");
       const seller =
-        get(".x-seller-account-text") || get(".ux-seller-section__item--seller a");
+        get(".ux-seller-section__item--seller a") || get(".x-seller-account-text");
       const sellerRating = get(".ux-seller-section__item--feedback");
-      const shipping = get(".ux-labels-values--shipping .ux-textspans");
-      const location = get(".ux-labels-values--toEstimatedDelivery .ux-textspans") ||
-        get(".ux-labels-values--ships-from .ux-textspans");
-      const returns = get(".ux-labels-values--returns .ux-textspans");
-
-      // Auction info
       const bids = get(".x-bid-count") || get(".vi-qtyS-bid-cnt");
       const timeLeft = get(".x-time-left .ux-textspans") || get(".vi-tm-left");
-      const buyItNowPrice = get(".x-bin-price__content .x-price-primary span");
+      const buyItNowPrice = get(".x-bin-price__content [class*=x-price-primary] span");
 
-      // Description snippet
+      // All label/value pairs (shipping, location, returns, specs, etc.)
       const descItems: string[] = [];
-      document.querySelectorAll(".ux-labels-values__labels-content").forEach((el) => {
-        const label = el.textContent?.trim() ?? "";
-        const value =
-          el.parentElement?.querySelector(".ux-labels-values__values-content")?.textContent?.trim() ?? "";
+      document.querySelectorAll(".ux-labels-values").forEach((el) => {
+        const label = el.querySelector(".ux-labels-values__labels")?.textContent?.trim() ?? "";
+        const value = el.querySelector(".ux-labels-values__values")?.textContent?.trim() ?? "";
         if (label && value) descItems.push(`${label}: ${value}`);
       });
 
@@ -140,9 +164,6 @@ async function getItemDetails(args: { item_id: string }): Promise<string> {
         timeLeft,
         seller,
         sellerRating,
-        shipping,
-        location,
-        returns,
         specs: descItems.slice(0, 20),
         images: images.slice(0, 5),
       };
