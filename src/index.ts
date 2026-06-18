@@ -222,7 +222,19 @@ async function placeBid(args: {
   bid_amount: number;
   username: string;
   password: string;
+  confirm?: boolean;
 }): Promise<string> {
+  // CONFIRM GATE: placing a bid commits money. Short-circuit BEFORE any browser/login.
+  if (args.confirm !== true) {
+    return JSON.stringify({
+      success: false,
+      preview: true,
+      action: "place_bid",
+      itemId: args.item_id,
+      bidAmount: args.bid_amount,
+      message: "PREVIEW ONLY — no bid was placed. Placing a bid is a binding commitment to pay. Re-call place_bid with confirm=true to actually bid.",
+    });
+  }
   const page = await newPage();
   try {
     // Sign in
@@ -240,7 +252,7 @@ async function placeBid(args: {
     // Enter bid amount
     const bidInput = await page.$("input#MaxBid, input[name='maxbid']");
     if (!bidInput) {
-      return JSON.stringify({ success: false, error: "No bid input found — item may not be an auction" });
+      return JSON.stringify({ success: false, isError: true, error: "No bid input found — item may not be an auction" });
     }
 
     await bidInput.fill(String(args.bid_amount));
@@ -254,16 +266,28 @@ async function placeBid(args: {
       await sleep(2000);
     }
 
+    // VERIFY-OR-FAIL-LOUD: only report success if eBay shows a real bid confirmation.
     const result = await safeText(page, ".bid-status, .vi-bid-action-txt, h1.y-h1");
+    const confirmed = !!result && /bid|highest|winning|confirm/i.test(result);
+    if (!confirmed) {
+      return JSON.stringify({
+        success: false,
+        isError: true,
+        itemId: args.item_id,
+        bidAmount: args.bid_amount,
+        error: "Could not confirm the bid was placed. It may NOT have completed — verify on ebay.com (My eBay > Bids/Offers) before assuming success.",
+      });
+    }
     return JSON.stringify({
       success: true,
       itemId: args.item_id,
       bidAmount: args.bid_amount,
-      status: result || "Bid placed — check eBay for confirmation",
+      status: result,
     });
   } catch (err: unknown) {
     return JSON.stringify({
       success: false,
+      isError: true,
       error: err instanceof Error ? err.message : String(err),
     });
   } finally {
@@ -276,7 +300,19 @@ async function buyItNow(args: {
   username: string;
   password: string;
   quantity?: number;
+  confirm?: boolean;
 }): Promise<string> {
+  // CONFIRM GATE: Buy It Now commits to a purchase. Short-circuit BEFORE any browser/login.
+  if (args.confirm !== true) {
+    return JSON.stringify({
+      success: false,
+      preview: true,
+      action: "buy_it_now",
+      itemId: args.item_id,
+      quantity: args.quantity ?? 1,
+      message: "PREVIEW ONLY — nothing was purchased. Buy It Now is a PAID action. Re-call buy_it_now with confirm=true to proceed to checkout.",
+    });
+  }
   const page = await newPage();
   try {
     // Sign in
@@ -302,25 +338,35 @@ async function buyItNow(args: {
     // Click Buy It Now
     const binBtn = await page.$("a#binBtn_btn, button#binBtn_btn, a[href*='bin'], .x-btn-primary a");
     if (!binBtn) {
-      return JSON.stringify({ success: false, error: "Buy It Now not available for this item" });
+      return JSON.stringify({ success: false, isError: true, error: "Buy It Now not available for this item" });
     }
     await binBtn.click();
     await page.waitForNavigation({ waitUntil: "domcontentloaded", timeout: 10000 });
 
+    // VERIFY-OR-FAIL-LOUD: confirm we actually reached the eBay checkout page.
     const pageTitle = await safeText(page, "h1, .page-title");
     const orderTotal = await safeText(page, ".order-total, .orderTotal, .vi-price");
-
+    const reachedCheckout = page.url().includes("checkout") || /checkout|review.*order|pay/i.test(pageTitle || "");
+    if (!reachedCheckout) {
+      return JSON.stringify({
+        success: false,
+        isError: true,
+        itemId: args.item_id,
+        error: "Could not confirm checkout was reached. The purchase flow may NOT have started — verify on ebay.com before assuming anything was bought.",
+      });
+    }
     return JSON.stringify({
       success: true,
       itemId: args.item_id,
       quantity: args.quantity ?? 1,
       orderTotal,
-      status: pageTitle || "Proceeded to checkout — review your order on eBay",
-      note: "Complete payment on eBay checkout page",
+      status: pageTitle,
+      note: "Reached eBay checkout. Payment must still be completed on the eBay checkout page — no payment has been submitted by this tool.",
     });
   } catch (err: unknown) {
     return JSON.stringify({
       success: false,
+      isError: true,
       error: err instanceof Error ? err.message : String(err),
     });
   } finally {
@@ -520,7 +566,7 @@ const TOOLS: Tool[] = [
   },
   {
     name: "place_bid",
-    description: "Place a bid on an eBay auction item. Requires eBay credentials.",
+    description: "Place a bid on an eBay auction item (binding commitment to pay). Requires confirm=true to execute; otherwise returns a preview without bidding.",
     inputSchema: {
       type: "object",
       properties: {
@@ -528,13 +574,14 @@ const TOOLS: Tool[] = [
         bid_amount: { type: "number", description: "Maximum bid amount in USD" },
         username: { type: "string", description: "eBay username or email" },
         password: { type: "string", description: "eBay password" },
+        confirm: { type: "boolean", description: "Must be true to actually place the bid. Defaults to false (preview only)." },
       },
       required: ["item_id", "bid_amount", "username", "password"],
     },
   },
   {
     name: "buy_it_now",
-    description: "Purchase an eBay item immediately using Buy It Now. Proceeds to checkout — final payment must be completed on eBay.",
+    description: "Purchase an eBay item immediately using Buy It Now (PAID action). Requires confirm=true to proceed to checkout; otherwise returns a preview. Final payment is completed on eBay.",
     inputSchema: {
       type: "object",
       properties: {
@@ -542,6 +589,7 @@ const TOOLS: Tool[] = [
         username: { type: "string", description: "eBay username or email" },
         password: { type: "string", description: "eBay password" },
         quantity: { type: "number", description: "Quantity to purchase (default 1)" },
+        confirm: { type: "boolean", description: "Must be true to actually proceed to checkout. Defaults to false (preview only)." },
       },
       required: ["item_id", "username", "password"],
     },

@@ -1,6 +1,6 @@
 {
   "name": "@striderlabs/mcp-ebay",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "MCP server connector for eBay - enables AI agents to search, bid, buy, and track orders on eBay",
   "main": "dist/index.js",
   "bin": {
@@ -11,7 +11,13 @@
     "start": "node dist/index.js",
     "dev": "ts-node src/index.ts"
   },
-  "keywords": ["mcp", "ebay", "browser-automation", "playwright", "ai-agent"],
+  "keywords": [
+    "mcp",
+    "ebay",
+    "browser-automation",
+    "playwright",
+    "ai-agent"
+  ],
   "author": "Strider Labs",
   "license": "MIT",
   "dependencies": {
